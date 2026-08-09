@@ -80,9 +80,33 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 - `ui_fullscreen` → toggle fullscreen
 - `capture_screenshot` → take a screenshot (regions: "full", "chart", "strategy_tester")
 
+### "Create a named watchlist / list for mobile"
+**Do NOT use `watchlist_add` / `watchlist_add_bulk` for named lists.** Those only dump into the *currently active* Desktop panel and often fail when Desktop is on empty New-tab (no chart). They also may not appear as a distinct cloud list on phone.
+
+Use cloud REST tools (CDP cookies from signed-in Desktop; **no open chart required**):
+
+1. `tv_launch` / `tv_ensure` — Desktop + CDP on `:9222`, user signed in
+2. `watchlist_cloud_list` — see existing named lists
+3. `watchlist_cloud_create` with `{ name, symbols }` — creates cloud list (or appends if name exists)
+4. Verify via `watchlist_cloud_list` — confirm name + symbol count
+
+CLI equivalent:
+```bash
+node tradingview-mcp/src/cli/index.js watchlist cloud-create "Martis Gold Silver" TVC:GOLD AMEX:GDX ...
+# or
+node workspace/scripts/tradingview/tv_watchlist_from_file.mjs "Martis Gold Silver" path/to/symbols.txt
+```
+
+Symbols: prefer full `EXCHANGE:SYMBOL` (`AMEX:GDX`, `TVC:GOLD`, `TSX:EDV`).
+
+### "Add tickers to whatever is open on Desktop right now"
+- `ui_open_panel` watchlist → `watchlist_add` / `watchlist_add_bulk` (active panel only)
+- Requires a real chart tab, not empty New-tab. If CDP target is New-tab / `api_available: false`, use cloud tools instead.
+
 ### "TradingView isn't running"
 - `tv_launch` → auto-detect and launch TradingView with CDP on Mac/Win/Linux
-- `tv_health_check` → verify connection is working
+- `tv_health_check` / `tv status` → verify connection is working
+- After relaunch Desktop may restore to **New tab only** (no chart). Cloud list tools still work; chart tools need a chart tab.
 
 ## Context Management Rules
 

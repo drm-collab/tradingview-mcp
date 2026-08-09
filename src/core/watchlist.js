@@ -365,3 +365,188 @@ export async function addBulk({ symbols }) {
 
   return { success: true, count: results.length, symbols: results };
 }
+
+// ---------------------------------------------------------------------------
+// Cloud named lists (REST + CDP cookies)
+// Prefer this over UI add/add-bulk when the user wants a *named* list that
+// syncs to mobile. UI tools only dump into the currently active panel.
+// ---------------------------------------------------------------------------
+
+const CDP_HOST = 'localhost';
+const CDP_PORT = 9222;
+
+async function _connectAnyPage() {
+  const resp = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
+  const targets = await resp.json();
+  const pick =
+    targets.find((t) => t.type === 'page' && /tradingview\.com\/chart/i.test(t.url || '')) ||
+    targets.find((t) => t.type === 'page' && /window\/index/.test(t.url || '')) ||
+    targets.find((t) => t.type === 'page' && /browser-api/.test(t.url || '')) ||
+    targets.find((t) => t.type === 'page' && /tradingview/i.test(t.url || '')) ||
+    targets.find((t) => t.type === 'page' && t.url);
+  if (!pick) {
+    throw new Error(
+      'No CDP page target. Launch TradingView Desktop with --remote-debugging-port=9222 (tv_launch / ensure_tv_cdp).'
+    );
+  }
+  const CDP = (await import('chrome-remote-interface')).default;
+  const client = await CDP({ host: CDP_HOST, port: CDP_PORT, target: pick.id });
+  await client.Network.enable();
+  return client;
+}
+
+async function _tvCookieHeader() {
+  const client = await _connectAnyPage();
+  try {
+    const { cookies } = await client.Network.getCookies({
+      urls: ['https://www.tradingview.com', 'https://tradingview.com'],
+    });
+    if (!cookies?.length) {
+      throw new Error('No tradingview.com cookies — sign in to TradingView Desktop first');
+    }
+    return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
+
+async function _tvRest(method, path, body, cookieHeader) {
+  const cookie = cookieHeader || (await _tvCookieHeader());
+  const r = await fetch(`https://www.tradingview.com${path}`, {
+    method,
+    headers: {
+      Cookie: cookie,
+      'X-Language': 'en',
+      'X-Requested-With': 'XMLHttpRequest',
+      Origin: 'https://www.tradingview.com',
+      Referer: 'https://www.tradingview.com/',
+      'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0 TradingView-MCP',
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(20000),
+  });
+  const text = await r.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* non-JSON */
+  }
+  if (r.status < 200 || r.status >= 300) {
+    throw new Error(`TV REST ${method} ${path} → ${r.status}: ${text.slice(0, 300)}`);
+  }
+  return { status: r.status, json, text };
+}
+
+/** List all custom cloud watchlists (id, name, symbol count). */
+export async function cloudList() {
+  const { json } = await _tvRest('GET', '/api/v1/symbols_list/custom/');
+  if (!Array.isArray(json)) throw new Error('Unexpected list response');
+  return {
+    success: true,
+    count: json.length,
+    lists: json.map((x) => ({
+      id: x.id,
+      name: x.name,
+      type: x.type,
+      symbol_count: (x.symbols || []).length,
+      symbols: x.symbols || [],
+      active: x.active,
+    })),
+  };
+}
+
+/**
+ * Create a named cloud watchlist with symbols (syncs to mobile).
+ * If a list with the same name exists, appends missing symbols.
+ */
+export async function cloudCreate({ name, symbols }) {
+  if (!name || typeof name !== 'string') throw new Error('name required');
+  const syms = (symbols || []).map((s) => String(s).trim()).filter(Boolean);
+  if (!syms.length) throw new Error('symbols required (EXCHANGE:SYMBOL preferred)');
+
+  const cookie = await _tvCookieHeader();
+  const existing = await _tvRest('GET', '/api/v1/symbols_list/custom/', undefined, cookie);
+  const lists = Array.isArray(existing.json) ? existing.json : [];
+  let target = lists.find((x) => x.name === name);
+
+  if (!target) {
+    const created = await _tvRest(
+      'POST',
+      '/api/v1/symbols_list/custom/?source=web-tvd',
+      { name, symbols: syms },
+      cookie
+    );
+    target = created.json;
+    return {
+      success: true,
+      action: 'created',
+      id: target.id,
+      name: target.name,
+      count: (target.symbols || []).length,
+      symbols: target.symbols || [],
+      note: 'Cloud list created — appears in Desktop + mobile after sync',
+    };
+  }
+
+  const have = new Set(target.symbols || []);
+  const missing = syms.filter((s) => !have.has(s));
+  if (!missing.length) {
+    return {
+      success: true,
+      action: 'unchanged',
+      id: target.id,
+      name: target.name,
+      count: (target.symbols || []).length,
+      symbols: target.symbols || [],
+    };
+  }
+
+  // Append missing (try append endpoints; recreate-merge not always available)
+  let appended = false;
+  for (const path of [
+    `/api/v1/symbols_list/custom/${target.id}/append/?source=web-tvd`,
+    `/api/v1/symbols_list/custom/${target.id}/add/?source=web-tvd`,
+  ]) {
+    try {
+      await _tvRest('POST', path, missing, cookie);
+      appended = true;
+      break;
+    } catch {
+      /* try next */
+    }
+  }
+  if (!appended) {
+    throw new Error(
+      `List "${name}" exists (id=${target.id}) but append failed. ` +
+        `Missing: ${missing.join(', ')}. Delete list in TV UI and re-run, or add via UI.`
+    );
+  }
+
+  const verify = await _tvRest('GET', '/api/v1/symbols_list/custom/', undefined, cookie);
+  const final = (verify.json || []).find((x) => x.id === target.id) || target;
+  return {
+    success: true,
+    action: 'appended',
+    id: final.id,
+    name: final.name,
+    count: (final.symbols || []).length,
+    symbols: final.symbols || [],
+    added: missing,
+  };
+}
+
+/** Append symbols to an existing cloud list by name or id. */
+export async function cloudAppend({ name, id, symbols }) {
+  const syms = (symbols || []).map((s) => String(s).trim()).filter(Boolean);
+  if (!syms.length) throw new Error('symbols required');
+  const cookie = await _tvCookieHeader();
+  const existing = await _tvRest('GET', '/api/v1/symbols_list/custom/', undefined, cookie);
+  const lists = Array.isArray(existing.json) ? existing.json : [];
+  const target = id
+    ? lists.find((x) => String(x.id) === String(id))
+    : lists.find((x) => x.name === name);
+  if (!target) throw new Error(`List not found: ${name || id}`);
+  return cloudCreate({ name: target.name, symbols: [...(target.symbols || []), ...syms] });
+}

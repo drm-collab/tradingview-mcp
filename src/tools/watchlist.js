@@ -39,7 +39,7 @@ export function registerWatchlistTools(server) {
     }
   });
 
-  server.tool('watchlist_add_bulk', 'Add multiple symbols to the TradingView watchlist in one batch', {
+  server.tool('watchlist_add_bulk', 'Add multiple symbols to the *active* TradingView watchlist panel (UI). Does NOT create a named cloud list — use watchlist_cloud_create for named lists that sync to mobile.', {
     symbols: z.array(z.string()).describe('Array of symbols to add (e.g., ["AAPL", "MSFT", "GOOGL"])'),
   }, async ({ symbols }) => {
     try { return jsonResult(await core.addBulk({ symbols })); }
@@ -53,4 +53,41 @@ export function registerWatchlistTools(server) {
       return jsonResult({ success: false, error: err.message }, true);
     }
   });
+
+  server.tool(
+    'watchlist_cloud_list',
+    'List all named custom cloud watchlists (id, name, symbols). Works without an open chart — needs Desktop signed in + CDP :9222.',
+    {},
+    async () => {
+      try { return jsonResult(await core.cloudList()); }
+      catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+    }
+  );
+
+  server.tool(
+    'watchlist_cloud_create',
+    'Create a *named* cloud watchlist with symbols (or append if name exists). Syncs to mobile. Prefer this over watchlist_add_bulk when user asks for a named list / phone list. Requires Desktop CDP cookies (tv_launch).',
+    {
+      name: z.string().describe('Watchlist name, e.g. "Martis Gold Silver"'),
+      symbols: z.array(z.string()).describe('Symbols, preferably EXCHANGE:SYMBOL (AMEX:GDX, TVC:GOLD)'),
+    },
+    async ({ name, symbols }) => {
+      try { return jsonResult(await core.cloudCreate({ name, symbols })); }
+      catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+    }
+  );
+
+  server.tool(
+    'watchlist_cloud_append',
+    'Append symbols to an existing named cloud watchlist by name or id.',
+    {
+      name: z.string().optional().describe('List name'),
+      id: z.union([z.string(), z.number()]).optional().describe('List id'),
+      symbols: z.array(z.string()).describe('Symbols to append'),
+    },
+    async ({ name, id, symbols }) => {
+      try { return jsonResult(await core.cloudAppend({ name, id, symbols })); }
+      catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+    }
+  );
 }
